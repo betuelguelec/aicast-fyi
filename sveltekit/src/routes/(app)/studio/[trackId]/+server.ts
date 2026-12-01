@@ -9,6 +9,18 @@ import { requireLogin } from '$lib/server/jwt.js';
 // const prisma = new PrismaClient();
 import { prisma } from '$lib/server/db'
 
+async function loadOerSources(trackId: string) {
+    return prisma.oerSource.findMany({
+        where: { trackId },
+        include: {
+            passages: {
+                orderBy: { position: 'asc' }
+            }
+        },
+        orderBy: { createdDate: 'asc' }
+    });
+}
+
 
 export const POST: RequestHandler = async ({ request, params, cookies }) => {
     const user = requireLogin(cookies);
@@ -38,6 +50,146 @@ export const POST: RequestHandler = async ({ request, params, cookies }) => {
 
         if (!ownedTrack) {
             return json({ success: false, error: 'Track not found' }, { status: 404 });
+        }
+
+        if (action === 'createOerSource') {
+            const title = String(form?.title ?? '').trim();
+            const creators = String(form?.creators ?? '').trim();
+            const sourceUrl = String(form?.sourceUrl ?? '').trim();
+            const licenceId = String(form?.licenceId ?? '').trim();
+            const licenceUrl = String(form?.licenceUrl ?? '').trim();
+
+            if (!title || !creators || !sourceUrl || !licenceId || !licenceUrl) {
+                return json({ success: false, error: 'Title, creators, source URL, licence, and licence URL are required' }, { status: 400 });
+            }
+
+            await prisma.oerSource.create({
+                data: {
+                    trackId,
+                    title,
+                    creators,
+                    sourceUrl,
+                    doi: String(form?.doi ?? '').trim() || null,
+                    licenceId,
+                    licenceUrl,
+                    language: String(form?.language ?? 'de').trim() || 'de',
+                    publicationYear: form?.publicationYear ? Number(form.publicationYear) : null,
+                    retrievedDate: form?.retrievedDate ? new Date(form.retrievedDate) : null,
+                    adaptationNote: String(form?.adaptationNote ?? '').trim() || null
+                }
+            });
+
+            return json({ success: true, oerSources: await loadOerSources(trackId) });
+        }
+
+        if (action === 'updateOerSource' || action === 'deleteOerSource') {
+            const sourceId = String(form?.sourceId ?? '');
+            const source = await prisma.oerSource.findFirst({
+                where: { id: sourceId, trackId },
+                select: { id: true }
+            });
+
+            if (!source) {
+                return json({ success: false, error: 'OER source not found' }, { status: 404 });
+            }
+
+            if (action === 'deleteOerSource') {
+                await prisma.oerSource.delete({ where: { id: sourceId } });
+            } else {
+                const title = String(form?.title ?? '').trim();
+                const creators = String(form?.creators ?? '').trim();
+                const sourceUrl = String(form?.sourceUrl ?? '').trim();
+                const licenceId = String(form?.licenceId ?? '').trim();
+                const licenceUrl = String(form?.licenceUrl ?? '').trim();
+
+                if (!title || !creators || !sourceUrl || !licenceId || !licenceUrl) {
+                    return json({ success: false, error: 'Title, creators, source URL, licence, and licence URL are required' }, { status: 400 });
+                }
+
+                await prisma.oerSource.update({
+                    where: { id: sourceId },
+                    data: {
+                        title,
+                        creators,
+                        sourceUrl,
+                        doi: String(form?.doi ?? '').trim() || null,
+                        licenceId,
+                        licenceUrl,
+                        language: String(form?.language ?? 'de').trim() || 'de',
+                        publicationYear: form?.publicationYear ? Number(form.publicationYear) : null,
+                        retrievedDate: form?.retrievedDate ? new Date(form.retrievedDate) : null,
+                        adaptationNote: String(form?.adaptationNote ?? '').trim() || null
+                    }
+                });
+            }
+
+            return json({ success: true, oerSources: await loadOerSources(trackId) });
+        }
+
+        if (action === 'createOerPassage') {
+            const sourceId = String(form?.sourceId ?? '');
+            const source = await prisma.oerSource.findFirst({
+                where: { id: sourceId, trackId },
+                select: { id: true }
+            });
+
+            if (!source) {
+                return json({ success: false, error: 'OER source not found' }, { status: 404 });
+            }
+
+            const position = (await prisma.oerPassage.aggregate({
+                where: { sourceId },
+                _max: { position: true }
+            }))._max.position ?? 0;
+
+            await prisma.oerPassage.create({
+                data: {
+                    sourceId,
+                    label: String(form?.label ?? 'New passage').trim() || 'New passage',
+                    text: String(form?.text ?? '').trim(),
+                    pageNumber: form?.pageNumber ? Number(form.pageNumber) : null,
+                    position: position + 10
+                }
+            });
+
+            return json({ success: true, oerSources: await loadOerSources(trackId) });
+        }
+
+        if (action === 'updateOerPassage' || action === 'deleteOerPassage') {
+            const passageId = String(form?.passageId ?? '');
+            const passage = await prisma.oerPassage.findFirst({
+                where: {
+                    id: passageId,
+                    source: { trackId }
+                },
+                select: { id: true }
+            });
+
+            if (!passage) {
+                return json({ success: false, error: 'OER passage not found' }, { status: 404 });
+            }
+
+            if (action === 'deleteOerPassage') {
+                await prisma.oerPassage.delete({ where: { id: passageId } });
+            } else {
+                const label = String(form?.label ?? '').trim();
+                const text = String(form?.text ?? '').trim();
+
+                if (!label || !text) {
+                    return json({ success: false, error: 'Passage label and text are required' }, { status: 400 });
+                }
+
+                await prisma.oerPassage.update({
+                    where: { id: passageId },
+                    data: {
+                        label,
+                        text,
+                        pageNumber: form?.pageNumber ? Number(form.pageNumber) : null
+                    }
+                });
+            }
+
+            return json({ success: true, oerSources: await loadOerSources(trackId) });
         }
 
         const actionsWithSegment = new Set([
@@ -127,6 +279,23 @@ export const POST: RequestHandler = async ({ request, params, cookies }) => {
                 where: { id: segmentId },
             });
 
+            const oerPassageIds: string[] = Array.isArray(form.oerPassageIds)
+                ? Array.from(new Set<string>(form.oerPassageIds.filter((id: unknown): id is string => typeof id === 'string')))
+                : [];
+
+            if (oerPassageIds.length > 0) {
+                const ownedPassageCount = await prisma.oerPassage.count({
+                    where: {
+                        id: { in: oerPassageIds },
+                        source: { trackId }
+                    }
+                });
+
+                if (ownedPassageCount !== oerPassageIds.length) {
+                    return json({ success: false, error: 'Invalid OER passage selection' }, { status: 400 });
+                }
+            }
+
 
             if (oldSegment?.text !== form.text) {
                 await prisma.segment.update({
@@ -145,11 +314,15 @@ export const POST: RequestHandler = async ({ request, params, cookies }) => {
                     systemPrompt: form.systemPrompt,
                     defaultAnswer: form.defaultAnswer,
                     type: form.type,
+                    oerPassages: {
+                        set: form.type === 'ai' ? oerPassageIds.map((id) => ({ id })) : []
+                    }
                 },
             });
 
             const updatedSegments = await prisma.segment.findMany({
                 where: { trackId: trackId },
+                include: { oerPassages: true },
                 orderBy: { position: 'asc' }
             });
     
@@ -177,6 +350,7 @@ export const POST: RequestHandler = async ({ request, params, cookies }) => {
         // / Fetch updated segments
         const updatedSegments = await prisma.segment.findMany({
             where: { trackId: trackId },
+            include: { oerPassages: true },
             orderBy: { position: 'asc' }
         });
 
@@ -202,6 +376,7 @@ export const POST: RequestHandler = async ({ request, params, cookies }) => {
          // / Fetch updated segments
         const updatedSegments = await prisma.segment.findMany({
             where: { trackId: trackId },
+            include: { oerPassages: true },
             orderBy: { position: 'asc' }
         });
 
@@ -226,6 +401,7 @@ export const POST: RequestHandler = async ({ request, params, cookies }) => {
          // / Fetch updated segments
         const updatedSegments = await prisma.segment.findMany({
             where: { trackId: trackId },
+            include: { oerPassages: true },
             orderBy: { position: 'asc' }
         });
 
@@ -245,6 +421,7 @@ export const POST: RequestHandler = async ({ request, params, cookies }) => {
         
         const updatedSegments = await prisma.segment.findMany({
             where: { trackId: trackId },
+            include: { oerPassages: true },
             orderBy: { position: 'asc' }
         });
 

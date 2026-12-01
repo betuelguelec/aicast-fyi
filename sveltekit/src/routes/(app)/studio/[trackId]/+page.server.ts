@@ -23,10 +23,19 @@ export const load: PageServerLoad = async ({ params, cookies }) => {
       segments: {
         include: {
           audio: true,
+          oerPassages: true,
         },
         orderBy: {
           position: 'asc',
         },
+      },
+      oerSources: {
+        include: {
+          passages: {
+            orderBy: { position: 'asc' },
+          },
+        },
+        orderBy: { createdDate: 'asc' },
       },
       // apiKeyAudio: {
       //   include: {
@@ -86,7 +95,8 @@ export const load: PageServerLoad = async ({ params, cookies }) => {
     voices,
     apiKeys,
     user,
-    episodes
+    episodes,
+    oerSources: track.oerSources
   };
 };
 

@@ -16,6 +16,22 @@ const prismaMock = vi.hoisted(() => ({
   },
   apiKey: {
     count: vi.fn()
+  },
+  oerSource: {
+    findFirst: vi.fn(),
+    findMany: vi.fn(),
+    create: vi.fn(),
+    update: vi.fn(),
+    delete: vi.fn()
+  },
+  oerPassage: {
+    findFirst: vi.fn(),
+    findMany: vi.fn(),
+    create: vi.fn(),
+    update: vi.fn(),
+    delete: vi.fn(),
+    count: vi.fn(),
+    aggregate: vi.fn()
   }
 }));
 
@@ -91,5 +107,44 @@ describe('Studio track ownership', () => {
 
     expect(response.status).toBe(400);
     expect(prismaMock.track.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects changes to an OER source outside the owned track', async () => {
+    prismaMock.track.findFirst.mockResolvedValue({ id: 'track-1' });
+    prismaMock.oerSource.findFirst.mockResolvedValue(null);
+
+    const response = await POST({
+      ...eventBase,
+      request: postBody({
+        action: 'updateOerSource',
+        form: { sourceId: 'foreign-source', title: 'Changed' }
+      })
+    } as never);
+
+    expect(response.status).toBe(404);
+    expect(prismaMock.oerSource.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects an OER passage selection from another track', async () => {
+    prismaMock.track.findFirst.mockResolvedValue({ id: 'track-1' });
+    prismaMock.segment.findFirst.mockResolvedValue({ id: 'segment-1' });
+    prismaMock.segment.findUnique.mockResolvedValue({ id: 'segment-1', text: 'Old text' });
+    prismaMock.oerPassage.count.mockResolvedValue(0);
+
+    const response = await POST({
+      ...eventBase,
+      request: postBody({
+        action: 'updateSegment',
+        form: {
+          segmentId: 'segment-1',
+          type: 'ai',
+          text: 'Generated text',
+          oerPassageIds: ['foreign-passage']
+        }
+      })
+    } as never);
+
+    expect(response.status).toBe(400);
+    expect(prismaMock.segment.update).not.toHaveBeenCalled();
   });
 });
