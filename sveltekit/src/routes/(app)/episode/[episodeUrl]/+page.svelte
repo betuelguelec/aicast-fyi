@@ -113,6 +113,7 @@ import { onMount } from 'svelte';
         {/each}
       </section>
     {/if}
+    </div>
       
 
   <!-- {/if} -->
