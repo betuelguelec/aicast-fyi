@@ -21,10 +21,10 @@ export async function POST({ request, cookies }) {
       if (action === 'createTrack') {
         const id = await newTrackUUID();
 
-        const openAiKey = await prisma.apiKey.findFirst({
+        const llmKey = await prisma.apiKey.findFirst({
             where: {
                 userId: user.id,
-                endpoint: 'openai'
+                endpoint: { in: ['openai', 'llmduckt'] }
             },
             orderBy: {
                 createdDate: 'desc'
@@ -46,7 +46,7 @@ export async function POST({ request, cookies }) {
                 id,
                 URL: newUrl,
                 userId: user.id,
-                apiKeyLLMId: openAiKey ? openAiKey.id : null,
+                apiKeyLLMId: llmKey ? llmKey.id : null,
                 apiKeyAudioId: elevenLabsKey ? elevenLabsKey.id : null,
                 createdDate: new Date()
             }
@@ -91,7 +91,10 @@ export async function POST({ request, cookies }) {
         return json({ success: true, message: "API Key deleted" });
 
       } else if (action == 'addApiKey') {
-        
+        const supportedEndpoints = ['openai', 'llmduckt', 'elevenlabs', 'shortcode'];
+        if (!supportedEndpoints.includes(endpoint)) {
+            return json({ success: false, error: 'Unsupported API provider' }, { status: 400 });
+        }
 
         if (endpoint == "shortcode") {
             const shortcodeKeys = await prisma.apiKey.findMany({

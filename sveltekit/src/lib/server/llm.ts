@@ -2,6 +2,9 @@ import OpenAI from 'openai';
 import { prisma } from '$lib/server/db';
 import { hashString } from '$lib/server/utils';
 
+const LLMDUCKT_BASE_URL = 'https://llm.tugraz.at/llmapi/v1/';
+const LLMDUCKT_RESPONSE_MODEL = 'tugrazflaait/zgx-2/mistral-small-4';
+
 async function getGenerationContext(systemPrompt: string, segmentId: string) {
     const segment = await prisma.segment.findFirst({
         where: { id: segmentId },
@@ -79,13 +82,14 @@ export async function generateLLMResponse(
 
         const { segment, effectiveSystemPrompt, sourceContextHash, passageIds } =
             await getGenerationContext(systemPrompt, segmentId);
-        if (!segment.track.apiKeyLLM || !segment.track.apiKeyLLM.key) {
+        const apiKey = segment.track.apiKeyLLM;
+        if (!apiKey?.key) {
             throw new Error('No API key for LLM found');
         }
-        
-
+        const apiKeyValue = apiKey.key;
         const openai = new OpenAI({
-            apiKey: segment.track.apiKeyLLM.key,
+            apiKey: apiKeyValue,
+            ...(apiKey.endpoint === 'llmduckt' ? { baseURL: LLMDUCKT_BASE_URL } : {})
         });
 
 
@@ -102,19 +106,32 @@ export async function generateLLMResponse(
         //     return { response: existingAIResponse.response, cached: true };
         // }
 
-        // Generate AI response using OpenAI's GPT-4o-mini
-        // console.log(`Generating AI response for input: "${userInput}"`);
-        const aiResponse = await openai.chat.completions.create({
-            model: "gpt-4o-mini", // Use GPT-4o-mini or a different OpenAI model if preferred
-            messages: [
-                { role: "developer", content: "You write educational podcast narration. Return only plain text without Markdown." },
-                { role: "system", content: effectiveSystemPrompt },
-                { role: "user", content: userInput }
-            ],
-            temperature: 0.7, // Adjust for creativity (0.0 = more predictable, 1.0 = highly creative)
-        });
+        let responseText: string;
 
-        const responseText = aiResponse.choices[0]?.message?.content?.trim() || "No response generated.";
+        if (apiKey.endpoint === 'llmduckt') {
+            const aiResponse = await openai.responses.create({
+                model: LLMDUCKT_RESPONSE_MODEL,
+                instructions: [
+                    'You write educational podcast narration. Return only plain text without Markdown.',
+                    effectiveSystemPrompt
+                ].join('\n\n'),
+                input: userInput
+            });
+
+            responseText = aiResponse.output_text.trim() || 'No response generated.';
+        } else {
+            const aiResponse = await openai.chat.completions.create({
+                model: 'gpt-4o-mini',
+                messages: [
+                    { role: 'developer', content: 'You write educational podcast narration. Return only plain text without Markdown.' },
+                    { role: 'system', content: effectiveSystemPrompt },
+                    { role: 'user', content: userInput }
+                ],
+                temperature: 0.7
+            });
+
+            responseText = aiResponse.choices[0]?.message?.content?.trim() || 'No response generated.';
+        }
 
         await prisma.lLMGeneratedText.create({
             data: {

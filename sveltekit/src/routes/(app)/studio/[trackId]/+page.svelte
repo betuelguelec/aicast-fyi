@@ -355,7 +355,7 @@ import Footer from '$lib/Footer.svelte';
         <label for="llmApiKey">API LLM</label>
         <select id="llmApiKey" bind:value={data.track.apiKeyLLMId}>
           <option value="" disabled selected>Select an API Key</option>
-          {#each data.apiKeys.filter(key => key.endpoint === 'openai') as key}
+          {#each data.apiKeys.filter(key => key.endpoint === 'openai' || key.endpoint === 'llmduckt') as key}
             <option value={key.id} selected={key.id === data.track.apiKeyLLMId}>{key.key}</option>
           {/each}
         </select>

@@ -204,6 +204,10 @@ API Keys: <button type="button" class="button small" on:click={() => showApiImpo
         OpenAI
       </label>
       <label>
+        <input type="radio" name="apiProvider" value="llmduckt" bind:group={selectedApiProvider} />
+        TU Graz LLMduckt
+      </label>
+      <label>
         <input type="radio" name="apiProvider" value="elevenlabs" bind:group={selectedApiProvider} />
         ElevenLabs
       </label>
