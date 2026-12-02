@@ -4,6 +4,13 @@ import { hashString } from '$lib/server/utils';
 
 const LLMDUCKT_BASE_URL = 'https://llm.tugraz.at/llmapi/v1/';
 const LLMDUCKT_RESPONSE_MODEL = 'tugrazflaait/zgx-2/mistral-small-4';
+const OPENAI_RESPONSE_MODEL = 'gpt-4o-mini';
+
+export function getProviderConfiguration(endpoint: string | null) {
+    return endpoint === 'llmduckt'
+        ? { provider: 'llmduckt', model: LLMDUCKT_RESPONSE_MODEL }
+        : { provider: 'openai', model: OPENAI_RESPONSE_MODEL };
+}
 
 async function getGenerationContext(systemPrompt: string, segmentId: string) {
     const segment = await prisma.segment.findFirst({
@@ -49,11 +56,14 @@ async function getGenerationContext(systemPrompt: string, segmentId: string) {
         ].join('\n')).join('\n\n')}`
         : '';
 
+    const providerConfiguration = getProviderConfiguration(segment.track.apiKeyLLM?.endpoint ?? null);
+
     return {
         segment,
         effectiveSystemPrompt: `${systemPrompt}${groundingInstructions}`,
         sourceContextHash,
-        passageIds: sourceContext.map((passage) => passage.passageId)
+        passageIds: sourceContext.map((passage) => passage.passageId),
+        ...providerConfiguration
     };
 }
 
@@ -61,7 +71,7 @@ async function getGenerationContext(systemPrompt: string, segmentId: string) {
  * Generates or retrieves an AI-generated response.
  *
  * - If the response already exists in the database, return the cached response.
- * - If not, use OpenAI's GPT-4o-mini to generate a new response, store it, and return it.
+ * - If not, use the selected provider and model to generate and store a new response.
  *
  * @param developerPrompt - The system prompt that guides the AI.
  * @param userInput - The actual user question or input.
@@ -80,7 +90,7 @@ export async function generateLLMResponse(
             throw new Error('system prompt, user input, and segmentId are required');
         }
 
-        const { segment, effectiveSystemPrompt, sourceContextHash, passageIds } =
+        const { segment, effectiveSystemPrompt, sourceContextHash, passageIds, provider, model } =
             await getGenerationContext(systemPrompt, segmentId);
         const apiKey = segment.track.apiKeyLLM;
         if (!apiKey?.key) {
@@ -108,9 +118,9 @@ export async function generateLLMResponse(
 
         let responseText: string;
 
-        if (apiKey.endpoint === 'llmduckt') {
+        if (provider === 'llmduckt') {
             const aiResponse = await openai.responses.create({
-                model: LLMDUCKT_RESPONSE_MODEL,
+                model,
                 instructions: [
                     'You write educational podcast narration. Return only plain text without Markdown.',
                     effectiveSystemPrompt
@@ -121,7 +131,7 @@ export async function generateLLMResponse(
             responseText = aiResponse.output_text.trim() || 'No response generated.';
         } else {
             const aiResponse = await openai.chat.completions.create({
-                model: 'gpt-4o-mini',
+                model,
                 messages: [
                     { role: 'developer', content: 'You write educational podcast narration. Return only plain text without Markdown.' },
                     { role: 'system', content: effectiveSystemPrompt },
@@ -141,6 +151,8 @@ export async function generateLLMResponse(
                 studentAnswer: userInput,
                 createdDate: new Date(),
                 sourceContextHash,
+                provider,
+                model,
                 oerPassages: {
                     connect: passageIds.map((id) => ({ id }))
                 }
@@ -173,7 +185,7 @@ export async function generateLLMResponse(
  * Generates or retrieves an AI-generated response.
  *
  * - If the response already exists in the database, return the cached response.
- * - If not, use OpenAI's GPT-4o-mini to generate a new response, store it, and return it.
+ * - If not, use the selected provider and model to generate and store a new response.
  *
  * @param systemPrompt - The system prompt that guides the AI.
  * @param userInput - The actual user question or input.
@@ -186,7 +198,7 @@ export async function checkOrGenerateLLMResponse(
     segmentId: string
 ): Promise<{ response: string, cached?: boolean }> {
     try {
-        const { sourceContextHash } = await getGenerationContext(systemPrompt, segmentId);
+        const { sourceContextHash, provider, model } = await getGenerationContext(systemPrompt, segmentId);
 
         const oldResponse = await prisma.lLMGeneratedText.findFirst({
             where: {
@@ -194,6 +206,8 @@ export async function checkOrGenerateLLMResponse(
                 studentAnswer: userInput,
                 systemPrompt: systemPrompt,
                 sourceContextHash,
+                provider,
+                model,
             },
             orderBy: { createdDate: 'desc' },
         });

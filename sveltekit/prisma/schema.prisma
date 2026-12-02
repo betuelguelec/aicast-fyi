@@ -201,8 +201,12 @@ model LLMGeneratedText {
   result            String?
   hashText          String?
   sourceContextHash String?
+  provider          String?
+  model             String?
 
   oerPassages OerPassage[] @relation("GeneratedTextOerPassages")
+
+  @@index([segmentId, provider, model])
 }
 
 model User {
