@@ -91,7 +91,7 @@ export async function POST({ request, cookies }) {
         return json({ success: true, message: "API Key deleted" });
 
       } else if (action == 'addApiKey') {
-        const supportedEndpoints = ['openai', 'llmduckt', 'elevenlabs', 'shortcode'];
+        const supportedEndpoints = ['openai', 'llmduckt', 'elevenlabs', 'docling', 'shortcode'];
         if (!supportedEndpoints.includes(endpoint)) {
             return json({ success: false, error: 'Unsupported API provider' }, { status: 400 });
         }

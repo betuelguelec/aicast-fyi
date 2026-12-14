@@ -15,6 +15,75 @@ import Footer from '$lib/Footer.svelte';
   export let data: { user: JwtUserPayload; trackId: string; track: Track; segments: SegmentWithOerPassages[]; apiKeys: ApiKeyWithVoices[]; voices: Voice[], episodes: Episode[]; oerSources: OerSourceWithPassages[] };
 
   let oerMessage = '';
+  let selectedOerFile: File | null = null;
+  let oerFileInput: HTMLInputElement;
+  let oerUploadTitle = '';
+  let isOerDragging = false;
+  let isUploadingOer = false;
+
+  function chooseOerFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    selectedOerFile = input.files?.[0] ?? null;
+    if (selectedOerFile && !oerUploadTitle) {
+      oerUploadTitle = selectedOerFile.name.replace(/\.[^.]+$/, '');
+    }
+  }
+
+  function dropOerFile(event: DragEvent) {
+    event.preventDefault();
+    isOerDragging = false;
+    selectedOerFile = event.dataTransfer?.files[0] ?? null;
+    if (selectedOerFile && !oerUploadTitle) {
+      oerUploadTitle = selectedOerFile.name.replace(/\.[^.]+$/, '');
+    }
+  }
+
+  function clearOerFile() {
+    selectedOerFile = null;
+    if (oerFileInput) oerFileInput.value = '';
+  }
+
+  function formatFileSize(bytes: number): string {
+    return bytes < 1024 * 1024
+      ? `${(bytes / 1024).toFixed(0)} KB`
+      : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  async function uploadOerFile(event: Event) {
+    event.preventDefault();
+    const form = event.currentTarget as HTMLFormElement;
+    if (!selectedOerFile) {
+      oerMessage = 'Choose or drop a source file first.';
+      return;
+    }
+
+    isUploadingOer = true;
+    oerMessage = 'Uploading and extracting source passages…';
+    const formData = new FormData(form);
+    formData.set('file', selectedOerFile, selectedOerFile.name);
+
+    try {
+      const response = await fetch(`/studio/${data.trackId}/oer-upload`, {
+        method: 'POST',
+        body: formData
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success) {
+        oerMessage = result.error || 'The source could not be uploaded.';
+        return;
+      }
+
+      data.oerSources = result.oerSources;
+      oerMessage = `Source imported. ${result.passageCount} passages are ready to review.`;
+      form.reset();
+      clearOerFile();
+      oerUploadTitle = '';
+    } catch {
+      oerMessage = 'The upload could not be completed. Check your connection and try again.';
+    } finally {
+      isUploadingOer = false;
+    }
+  }
 
   async function sendOerAction(action: string, form: Record<string, unknown>) {
     oerMessage = 'Saving...';
@@ -390,6 +459,90 @@ import Footer from '$lib/Footer.svelte';
       <h2>OER Sources</h2>
       <p>Add openly licensed source material and divide it into passages. AI segments can then be grounded in selected passages.</p>
 
+      <details class="oer-upload-panel" open>
+        <summary>Import a source file</summary>
+        <p>Drop a file here or choose it from your device. One file can be imported per source.</p>
+        <p class="upload-note">Text and subtitle files are processed locally. PDF, Office, HTML, and image files are processed by the configured TU Graz Docling service.</p>
+        <p class="upload-note">The file contents are extracted into passages; the original file is not stored. Check the source and licence details yourself before importing: this tool does not verify whether a file is openly licensed.</p>
+        {#if !data.apiKeys.some((key) => key.endpoint === 'docling' && key.key)}
+          <p class="upload-note">Add a Docling (TU Graz) key in <a href="/studio">Studio</a> to import PDF, Office, HTML, and image files. Text and subtitle files work without it.</p>
+        {/if}
+
+        <form class="oer-upload-form" on:submit={uploadOerFile}>
+          <div
+            class="oer-dropzone"
+            class:drag-active={isOerDragging}
+            role="region"
+            aria-label="OER file drop area"
+            on:dragover|preventDefault={() => (isOerDragging = true)}
+            on:dragleave={() => (isOerDragging = false)}
+            on:drop={dropOerFile}
+          >
+            <p><strong>Drag and drop your source file here</strong></p>
+            <label class="file-picker" for="oer-upload-file">Choose file from device</label>
+            <input
+              id="oer-upload-file"
+              bind:this={oerFileInput}
+              class="visually-hidden"
+              type="file"
+              accept=".pdf,.docx,.pptx,.xlsx,.html,.htm,.md,.markdown,.txt,.vtt,.srt,.png,.jpg,.jpeg"
+              on:change={chooseOerFile}
+            />
+            {#if selectedOerFile}
+              <div class="selected-file-row">
+                <p class="selected-file">{selectedOerFile.name} · {formatFileSize(selectedOerFile.size)}</p>
+                <button
+                  class="remove-file"
+                  type="button"
+                  aria-label={`Remove ${selectedOerFile.name}`}
+                  title="Remove selected file"
+                  on:click={clearOerFile}
+                >×</button>
+              </div>
+            {:else}
+              <p>PDF, DOCX, PPTX, XLSX, HTML, Markdown, text, subtitles, PNG, or JPEG · max. 50 MB</p>
+            {/if}
+          </div>
+
+          <div class="oer-upload-fields">
+            <label for="upload-source-title">Source title</label>
+            <input id="upload-source-title" name="title" bind:value={oerUploadTitle} required />
+
+            <label for="upload-source-creators">Creator(s)</label>
+            <input id="upload-source-creators" name="creators" required />
+
+            <label for="upload-source-url">Original source URL</label>
+            <input id="upload-source-url" name="sourceUrl" type="url" placeholder="https://…" required />
+
+            <div class="oer-grid">
+              <div>
+                <label for="upload-source-licence">Licence identifier</label>
+                <input id="upload-source-licence" name="licenceId" placeholder="CC BY 4.0" required />
+              </div>
+              <div>
+                <label for="upload-source-licence-url">Licence URL</label>
+                <input id="upload-source-licence-url" name="licenceUrl" type="url" placeholder="https://creativecommons.org/licenses/…" required />
+              </div>
+              <div>
+                <label for="upload-source-language">Language</label>
+                <input id="upload-source-language" name="language" value="de" />
+              </div>
+              <div>
+                <label for="upload-source-doi">DOI (optional)</label>
+                <input id="upload-source-doi" name="doi" />
+              </div>
+            </div>
+
+            <label for="upload-source-adaptation">Adaptation note (optional)</label>
+            <textarea id="upload-source-adaptation" name="adaptationNote" placeholder="For example: passages selected and adapted for a personalised educational podcast."></textarea>
+          </div>
+
+          <button type="submit" disabled={!selectedOerFile || isUploadingOer}>
+            {isUploadingOer ? 'Uploading and extracting…' : 'Upload and extract passages'}
+          </button>
+        </form>
+      </details>
+
       {#each data.oerSources as source}
         <article class="oer-source">
           <form on:submit={(event) => updateOerSource(event, source.id)}>
@@ -478,7 +631,7 @@ import Footer from '$lib/Footer.svelte';
         </form>
       </details>
 
-      {#if oerMessage}<p>{oerMessage}</p>{/if}
+      {#if oerMessage}<p aria-live="polite">{oerMessage}</p>{/if}
     </section>
 
     <hr />
@@ -599,3 +752,98 @@ import Footer from '$lib/Footer.svelte';
 </main>
 
 <Footer />
+
+<style>
+  .oer-upload-panel {
+    margin: 1.5rem 0;
+    padding: 1rem;
+    border: 1px solid #d7c6ec;
+    border-radius: 0.6rem;
+    background: #fcfaff;
+  }
+
+  .oer-upload-form,
+  .oer-upload-fields {
+    display: grid;
+    gap: 0.65rem;
+  }
+
+  .oer-dropzone {
+    display: grid;
+    justify-items: center;
+    gap: 0.35rem;
+    margin: 1rem 0;
+    padding: 2rem 1rem;
+    border: 2px dashed #8a58bd;
+    border-radius: 0.6rem;
+    text-align: center;
+    background: #fff;
+  }
+
+  .oer-dropzone.drag-active {
+    border-color: #54208d;
+    background: #f0e5fb;
+  }
+
+  .oer-dropzone p {
+    margin: 0.2rem;
+  }
+
+  .file-picker {
+    display: inline-block;
+    padding: 0.5rem 0.9rem;
+    border-radius: 0.35rem;
+    color: #fff;
+    background: #7136b8;
+    cursor: pointer;
+  }
+
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .selected-file {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .selected-file-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.6rem;
+    max-width: 100%;
+  }
+
+  .remove-file {
+    flex: 0 0 auto;
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
+    border: 1px solid #8a58bd;
+    border-radius: 50%;
+    color: #54208d;
+    background: #fff;
+    font-size: 1.25rem;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .upload-note {
+    font-size: 0.9rem;
+    opacity: 0.8;
+  }
+
+  .oer-upload-form button:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+</style>

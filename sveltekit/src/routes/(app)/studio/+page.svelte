@@ -212,6 +212,10 @@ API Keys: <button type="button" class="button small" on:click={() => showApiImpo
         ElevenLabs
       </label>
       <label>
+        <input type="radio" name="apiProvider" value="docling" bind:group={selectedApiProvider} />
+        Docling (TU Graz)
+      </label>
+      <label>
         <input type="radio" name="apiProvider" value="shortcode" bind:group={selectedApiProvider} />
         Shortcode
       </label>
