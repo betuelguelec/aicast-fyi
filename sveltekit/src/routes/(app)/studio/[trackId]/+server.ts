@@ -27,7 +27,7 @@ export const POST: RequestHandler = async ({ request, params, cookies }) => {
 
     try {
         // console.log('params', params);
-        let { form, action, segmentId } = await request.json();
+        let { form, action, segmentId, episodeId: requestedEpisodeId } = await request.json();
         // console.log('action', action);
         
         if (typeof form === 'string') {
@@ -50,6 +50,150 @@ export const POST: RequestHandler = async ({ request, params, cookies }) => {
 
         if (!ownedTrack) {
             return json({ success: false, error: 'Track not found' }, { status: 404 });
+        }
+
+        if (action === 'getEpisodeAudioFiles') {
+            const episodeId = String(requestedEpisodeId ?? '');
+            const episode = await prisma.episode.findFirst({
+                where: { id: episodeId, trackId },
+                include: {
+                    track: { include: { segments: { include: { audio: true }, orderBy: { position: 'asc' } } } }
+                }
+            });
+            if (!episode) return json({ success: false, error: 'Episode not found for this Track.' }, { status: 404 });
+            if (!episode.voice_id) return json({ success: false, error: 'The Episode has no selected voice.' }, { status: 400 });
+
+            let answers: Record<string, string> = {};
+            try {
+                const parsed: unknown = JSON.parse(episode.answers ?? '{}');
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    answers = Object.fromEntries(Object.entries(parsed).map(([question, answer]) => [question, String(answer)]));
+                }
+            } catch {
+                return json({ success: false, error: 'The Episode answers could not be read.' }, { status: 400 });
+            }
+
+            const files: Array<{ filename: string; title: string }> = [];
+            for (const segment of episode.track.segments) {
+                let sourceAudio = segment.type === 'audio' && segment.audio?.sourceAudioId === null ? segment.audio : null;
+                let spokenText = segment.text;
+                if (segment.type === 'ai') {
+                    const answer = segment.studentQuestion ? answers[segment.studentQuestion] : undefined;
+                    if (!answer || !segment.systemPrompt) continue;
+                    const generated = await prisma.lLMGeneratedText.findFirst({
+                        where: { segmentId: segment.id, studentAnswer: answer, systemPrompt: segment.systemPrompt },
+                        orderBy: { createdDate: 'desc' }
+                    });
+                    spokenText = generated?.result ?? null;
+                    sourceAudio = spokenText ? await findAudioForTextAndVoice(spokenText, episode.voice_id) : null;
+                } else if (segment.type === 'text' && spokenText) {
+                    sourceAudio = await findAudioForTextAndVoice(spokenText, episode.voice_id);
+                }
+
+                if (!sourceAudio?.folder) continue;
+                files.push({
+                    filename: `${sourceAudio.folder}/${sourceAudio.fileName || `${sourceAudio.id}.mp3`}`,
+                    title: sourceAudio.text?.trim() || spokenText?.trim() || 'Episode audio'
+                });
+            }
+
+            return json({ success: true, files });
+        }
+
+        if (action === 'addEpisodeAudio') {
+            const episodeId = String(requestedEpisodeId ?? '');
+            const episode = await prisma.episode.findFirst({
+                where: { id: episodeId, trackId },
+                include: {
+                    track: { include: { segments: { include: { audio: true }, orderBy: { position: 'asc' } } } }
+                }
+            });
+            if (!episode) return json({ success: false, error: 'Episode not found for this Track.' }, { status: 404 });
+            if (!episode.voice_id) return json({ success: false, error: 'The episode has no selected voice.' }, { status: 400 });
+
+            const existingImport = await prisma.segment.findFirst({
+                where: {
+                    trackId,
+                    type: 'audio',
+                    audio: { is: { sourceEpisodeId: episode.id } },
+                },
+                select: { id: true },
+            });
+            if (existingImport) {
+                return json({ success: false, error: 'This Episode has already been added to the Track.' }, { status: 409 });
+            }
+
+            let answers: Record<string, string> = {};
+            try {
+                const parsed: unknown = JSON.parse(episode.answers ?? '{}');
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    answers = Object.fromEntries(Object.entries(parsed).map(([question, answer]) => [question, String(answer)]));
+                }
+            } catch {
+                answers = {};
+            }
+
+            const clips: Array<{ audioId: string; folder: string; fileName: string; sourceName: string }> = [];
+            for (const segment of episode.track.segments) {
+                let sourceAudio = segment.type === 'audio' && segment.audio?.sourceAudioId === null
+                    ? segment.audio
+                    : null;
+                let spokenText = segment.text;
+
+                if (segment.type === 'ai') {
+                    const studentAnswer = segment.studentQuestion ? answers[segment.studentQuestion] : undefined;
+                    if (!studentAnswer || !segment.systemPrompt) continue;
+                    const generated = await prisma.lLMGeneratedText.findFirst({
+                        where: { segmentId: segment.id, studentAnswer, systemPrompt: segment.systemPrompt },
+                        orderBy: { createdDate: 'desc' }
+                    });
+                    spokenText = generated?.result ?? null;
+                    sourceAudio = spokenText ? await findAudioForTextAndVoice(spokenText, episode.voice_id) : null;
+                } else if (segment.type === 'text' && spokenText) {
+                    sourceAudio = await findAudioForTextAndVoice(spokenText, episode.voice_id);
+                }
+
+                if (!sourceAudio?.folder) continue;
+                const fileName = sourceAudio.fileName || `${sourceAudio.id}.mp3`;
+                const rawSourceName = sourceAudio.text?.trim() || spokenText?.trim() || `Audio ${sourceAudio.id.slice(0, 8)}`;
+                const sourceName = rawSourceName.length > 60 ? `${rawSourceName.slice(0, 57).trimEnd()}…` : rawSourceName;
+                clips.push({ audioId: sourceAudio.id, folder: sourceAudio.folder, fileName, sourceName });
+            }
+
+            if (clips.length === 0) {
+                return json({ success: false, error: 'No audio clips could be resolved for this episode.' }, { status: 400 });
+            }
+
+            const episodeName = episode.title?.trim() || `Episode ${episode.id.slice(0, 8)}`;
+            const startPosition = await getMaxPosition(trackId);
+            await prisma.$transaction(async (transaction) => {
+                for (const [index, clip] of clips.entries()) {
+                    const version = await transaction.audio.create({
+                        data: {
+                            folder: clip.folder,
+                            fileName: clip.fileName,
+                            sourceAudioId: clip.audioId,
+                            sourceEpisodeId: episode.id,
+                            text: `${clip.sourceName}_${episodeName}`
+                        }
+                    });
+                    await transaction.segment.create({
+                        data: {
+                            trackId,
+                            type: 'audio',
+                            audioId: version.id,
+                            position: startPosition + (index + 1) * 10
+                        }
+                    });
+                }
+            });
+
+            const segments = await prisma.segment.findMany({
+                where: { trackId },
+                include: { audio: true, oerPassages: true },
+                orderBy: { position: 'asc' }
+            });
+            return json({ success: true, addedCount: clips.length, segments });
         }
 
         if (action === 'createOerSource') {

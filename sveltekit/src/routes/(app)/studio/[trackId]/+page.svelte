@@ -1,6 +1,6 @@
 <script lang="ts">
   import SegmentRender from './SegmentRender.svelte';
-import type { Voice, ApiKey, Episode, OerSource, OerPassage } from '@prisma/client';
+import type { Voice, ApiKey, Episode, OerSource, OerPassage, Audio } from '@prisma/client';
 import type { JwtUserPayload } from '$lib/server/jwt.ts';
 
 import Footer from '$lib/Footer.svelte';
@@ -10,7 +10,7 @@ import Footer from '$lib/Footer.svelte';
 
   type ApiKeyWithVoices = ApiKey & { voices: Voice[] };
   type OerSourceWithPassages = OerSource & { passages: OerPassage[] };
-  type SegmentWithOerPassages = Segment & { oerPassages: OerPassage[] };
+  type SegmentWithOerPassages = Segment & { oerPassages: OerPassage[]; audio: Audio | null };
 
   export let data: { user: JwtUserPayload; trackId: string; track: Track; segments: SegmentWithOerPassages[]; apiKeys: ApiKeyWithVoices[]; voices: Voice[], episodes: Episode[]; oerSources: OerSourceWithPassages[] };
 
@@ -20,6 +20,208 @@ import Footer from '$lib/Footer.svelte';
   let oerUploadTitle = '';
   let isOerDragging = false;
   let isUploadingOer = false;
+
+  let audioDialog: HTMLDialogElement;
+  let audioMessage = '';
+  let audioPlaylistMessage = '';
+  let selectedAudioFile: File | null = null;
+  let audioFileInput: HTMLInputElement;
+  let isAudioDragging = false;
+  let isAddingAudio = false;
+  let selectedEpisodeId = '';
+  let audioSourceId = '';
+  let appendSourceType: 'episode' | 'upload' = 'episode';
+
+  function chooseAudioFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    selectedAudioFile = input.files?.[0] ?? null;
+  }
+
+  function dropAudioFile(event: DragEvent) {
+    event.preventDefault();
+    isAudioDragging = false;
+    selectedAudioFile = event.dataTransfer?.files[0] ?? null;
+    if (audioFileInput && selectedAudioFile) {
+      const transfer = new DataTransfer();
+      transfer.items.add(selectedAudioFile);
+      audioFileInput.files = transfer.files;
+    }
+  }
+
+  function clearAudioFile() {
+    selectedAudioFile = null;
+    if (audioFileInput) audioFileInput.value = '';
+  }
+
+  function closeAudioDialog() {
+    audioDialog?.close();
+    audioMessage = '';
+    clearAudioFile();
+    selectedEpisodeId = '';
+    audioSourceId = '';
+    appendSourceType = 'episode';
+  }
+
+  function getAudioUrl(filename: string): string {
+    return `/api/audio/${filename.split('/').map(encodeURIComponent).join('/')}`;
+  }
+
+  async function decodeAudio(source: Blob | string, context: AudioContext): Promise<AudioBuffer> {
+    const response = typeof source === 'string' ? await fetch(getAudioUrl(source)) : null;
+    if (response && !response.ok) throw new Error('An audio file could not be loaded.');
+    const bytes = response ? await response.arrayBuffer() : await (source as Blob).arrayBuffer();
+    return context.decodeAudioData(bytes.slice(0));
+  }
+
+  function encodeWav(buffer: AudioBuffer): Blob {
+    const channels = Math.min(buffer.numberOfChannels, 2);
+    const bytesPerSample = 2;
+    const dataLength = buffer.length * channels * bytesPerSample;
+    const wav = new ArrayBuffer(44 + dataLength);
+    const view = new DataView(wav);
+    const writeText = (offset: number, value: string) => {
+      for (let index = 0; index < value.length; index += 1) view.setUint8(offset + index, value.charCodeAt(index));
+    };
+    writeText(0, 'RIFF');
+    view.setUint32(4, 36 + dataLength, true);
+    writeText(8, 'WAVE');
+    writeText(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, channels, true);
+    view.setUint32(24, buffer.sampleRate, true);
+    view.setUint32(28, buffer.sampleRate * channels * bytesPerSample, true);
+    view.setUint16(32, channels * bytesPerSample, true);
+    view.setUint16(34, 16, true);
+    writeText(36, 'data');
+    view.setUint32(40, dataLength, true);
+    let offset = 44;
+    for (let frame = 0; frame < buffer.length; frame += 1) {
+      for (let channel = 0; channel < channels; channel += 1) {
+        const sample = Math.max(-1, Math.min(1, buffer.getChannelData(channel)[frame]));
+        view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+        offset += bytesPerSample;
+      }
+    }
+    return new Blob([wav], { type: 'audio/wav' });
+  }
+
+  async function combineAudio(sources: Array<Blob | string>): Promise<{ file: Blob; duration: number }> {
+    const audioContext = new AudioContext();
+    try {
+      const clips = await Promise.all(sources.map((source) => decodeAudio(source, audioContext)));
+      const duration = clips.reduce((sum, clip) => sum + clip.duration, 0);
+      const sampleRate = 44100;
+      const offlineContext = new OfflineAudioContext(2, Math.ceil(duration * sampleRate), sampleRate);
+      let startAt = 0;
+      for (const clip of clips) {
+        const source = offlineContext.createBufferSource();
+        source.buffer = clip;
+        source.connect(offlineContext.destination);
+        source.start(startAt);
+        startAt += clip.duration;
+      }
+      return { file: encodeWav(await offlineContext.startRendering()), duration };
+    } finally {
+      await audioContext.close();
+    }
+  }
+
+  async function composeAudioVersion(event: Event) {
+    event.preventDefault();
+    if (!audioSourceId) {
+      audioMessage = 'Choose the Track or an existing version to extend.';
+      return;
+    }
+    if (appendSourceType === 'episode' && !selectedEpisodeId) {
+      audioMessage = 'Choose an Episode to append.';
+      return;
+    }
+    if (appendSourceType === 'upload' && !selectedAudioFile) {
+      audioMessage = 'Choose or drop an audio file to append.';
+      return;
+    }
+    if (audioSourceId === 'track' && audioPlaylist.length === 0) {
+      audioMessage = 'The Track has no playable audio yet.';
+      return;
+    }
+
+    isAddingAudio = true;
+    try {
+      audioMessage = 'Preparing the combined audio…';
+      const baseAudioFiles = audioSourceId === 'track'
+        ? audioPlaylist.slice()
+        : [(() => {
+            const base = visibleAudioSegments.find((segment) => segment.audioId === audioSourceId)?.audio;
+            if (!base?.folder) throw new Error('Choose an existing audio version to extend.');
+            return `${base.folder}/${base.fileName || `${base.id}.mp3`}`;
+          })()];
+
+      let appendedSources: Array<Blob | string>;
+      let episodeId = '';
+      if (appendSourceType === 'episode') {
+        episodeId = selectedEpisodeId;
+        const response = await fetch(`/studio/${data.trackId}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'getEpisodeAudioFiles', episodeId })
+        });
+        const result = await response.json();
+        if (!response.ok || !result.success || !Array.isArray(result.files) || result.files.length === 0) {
+          throw new Error(result.error || 'The selected Episode has no playable audio.');
+        }
+        appendedSources = result.files.map((item: { filename: string }) => item.filename);
+      } else {
+        appendedSources = [selectedAudioFile as File];
+      }
+
+      const combined = await combineAudio([...baseAudioFiles, ...appendedSources]);
+      if (combined.file.size > 50 * 1024 * 1024) {
+        throw new Error('The combined audio exceeds the 50 MB upload limit.');
+      }
+      const formData = new FormData();
+      formData.set('file', combined.file, 'combined-track-audio.wav');
+      formData.set('baseAudioId', audioSourceId === 'track' ? '' : audioSourceId);
+      if (episodeId) formData.set('episodeId', episodeId);
+      if (appendSourceType === 'upload' && selectedAudioFile) {
+        formData.set('appendName', selectedAudioFile.name.replace(/\.[^.]+$/, ''));
+      }
+      const response = await fetch(`/studio/${data.trackId}/audio-upload`, { method: 'POST', body: formData });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.error || 'The combined audio could not be saved.');
+      data.segments = result.segments;
+      audioMessage = `Combined version created · ${Math.round(combined.duration)} seconds. The source audio remains unchanged.`;
+      clearAudioFile();
+      selectedEpisodeId = '';
+      audioSourceId = '';
+    } catch (caught) {
+      audioMessage = caught instanceof Error ? caught.message : 'The combined audio could not be created.';
+    } finally {
+      isAddingAudio = false;
+    }
+  }
+
+  async function deleteAudioVersion(segmentId: string) {
+    audioPlaylistMessage = 'Removing this audio version…';
+    try {
+      const response = await fetch(`/studio/${data.trackId}/audio-upload`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ segmentId })
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success) {
+        audioPlaylistMessage = result.error || `The audio version could not be removed (HTTP ${response.status}).`;
+        return;
+      }
+      data.segments = result.segments;
+      audioPlaylistMessage = 'Audio version removed. The source audio remains unchanged.';
+    } catch (caught) {
+      audioPlaylistMessage = caught instanceof Error
+        ? `The audio version could not be removed: ${caught.message}`
+        : 'The audio version could not be removed. Check your connection and try again.';
+    }
+  }
 
   function chooseOerFile(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
@@ -47,6 +249,11 @@ import Footer from '$lib/Footer.svelte';
     return bytes < 1024 * 1024
       ? `${(bytes / 1024).toFixed(0)} KB`
       : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function audioLabel(audio: Audio | null, fallback: string): string {
+    const label = audio?.text?.trim() || audio?.fileName || fallback;
+    return label.length > 72 ? `${label.slice(0, 69).trimEnd()}…` : label;
   }
 
   async function uploadOerFile(event: Event) {
@@ -143,12 +350,17 @@ import Footer from '$lib/Footer.svelte';
   let audioPlaylist: string[] = []; // Store audio filenames
   let currentAudioIndex = 0;
   let audioPlayer : HTMLAudioElement;
+  $: visibleAudioSegments = data.segments.filter((segment) => segment.type === 'audio' && Boolean(segment.audio?.folder));
 
     // Use an object to store audio in the correct order
   let audioMap: Record<number, string> = {};
 
     // When audio is loaded, store it in the correct order
   function onAudioLoaded(position: number, filename: string) {
+    if (data.segments.find((segment) => segment.position === position)?.type === 'audio') {
+      delete audioMap[position];
+      return;
+    }
     // console.log('Audio loaded:', position, filename);
     audioMap[position] = filename;
     // console.log('Audio audioMap:', audioMap);
@@ -194,6 +406,12 @@ import Footer from '$lib/Footer.svelte';
 
   function handleAudioEnd() {
     playNextAudio();
+  }
+
+  function playAudioFile(filename: string) {
+    audioPlayer.src = `/api/audio/${filename}`;
+    audioPlayer.load();
+    void audioPlayer.play().catch((error: unknown) => console.error('Audio playback failed:', error));
   }
 
 
@@ -639,8 +857,27 @@ import Footer from '$lib/Footer.svelte';
 
   <div class="audio-playlist">
     <h3>Audio Playlist</h3>
-    <button on:click={startPlaylist} class="play">Play All</button>
+    <div class="playlist-actions">
+      <button on:click={startPlaylist} class="play">Play All</button>
+      <button type="button" class="add-audio-icon" aria-label="Add audio" title="Add audio" on:click={() => audioDialog.showModal()}>+</button>
+    </div>
     <audio bind:this={audioPlayer} on:ended={handleAudioEnd} controls></audio>
+
+    {#if visibleAudioSegments.length > 0}
+      <div class="audio-segment-list" aria-label="Audio segments in this Track">
+        {#each visibleAudioSegments as segment, index (segment.id)}
+          {@const filename = `${segment.audio!.folder}/${segment.audio!.fileName || `${segment.audio!.id}.mp3`}`}
+          <div class="audio-segment-row">
+            <span>{segment.audio?.text || `Audio version ${index + 1}`}</span>
+            <div class="audio-row-actions">
+              <button type="button" class="audio-row-play" on:click={() => playAudioFile(filename)}>Play</button>
+              <button type="button" class="audio-row-delete" aria-label={`Delete ${segment.audio?.text || `audio version ${index + 1}`}`} on:click={() => deleteAudioVersion(segment.id)}>×</button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+    {#if audioPlaylistMessage}<p class="audio-status" aria-live="polite">{audioPlaylistMessage}</p>{/if}
 
     <!-- 
 
@@ -650,6 +887,62 @@ import Footer from '$lib/Footer.svelte';
     {/each} -->
   
   </div>
+
+  <dialog bind:this={audioDialog} class="audio-dialog" aria-labelledby="audio-dialog-title">
+    <div class="audio-dialog-header">
+      <h2 id="audio-dialog-title">Add audio to this Track</h2>
+      <button type="button" aria-label="Close" on:click={closeAudioDialog}>×</button>
+    </div>
+
+    <form on:submit={composeAudioVersion}>
+      <label for="audio-version-source">Extend this audio</label>
+      <select id="audio-version-source" bind:value={audioSourceId} required>
+        <option value="">Select a starting audio</option>
+        <option value="track">Current Track audio (Play All)</option>
+        {#each visibleAudioSegments as segment, index (segment.id)}
+          {#if segment.audio}<option value={segment.audio.id}>{audioLabel(segment.audio, `Audio version ${index + 1}`)}</option>{/if}
+        {/each}
+      </select>
+
+      <label for="append-source-type">Append from</label>
+      <select id="append-source-type" bind:value={appendSourceType}>
+        <option value="episode">Generated Episode</option>
+        <option value="upload">Audio file</option>
+      </select>
+
+      {#if appendSourceType === 'episode'}
+        <label for="episode-audio-source">Episode</label>
+        <select id="episode-audio-source" bind:value={selectedEpisodeId} required>
+          <option value="">Select an Episode</option>
+          {#each data.episodes as episode}
+            <option value={episode.id}>{episode.title || `Episode ${episode.id.slice(0, 8)}`}</option>
+          {/each}
+        </select>
+      {:else}
+        <div
+          class:dragging={isAudioDragging}
+          class="audio-dropzone"
+          role="button"
+          tabindex="0"
+          on:dragover={(event) => { event.preventDefault(); isAudioDragging = true; }}
+          on:dragleave={() => isAudioDragging = false}
+          on:drop={dropAudioFile}
+          on:keydown={(event) => { if (event.key === 'Enter' || event.key === ' ') audioFileInput?.click(); }}
+          on:click={() => audioFileInput?.click()}
+        >
+          <p>Drop an audio file here or choose a file to append</p>
+          <input bind:this={audioFileInput} type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.webm" on:change={chooseAudioFile} />
+          {#if selectedAudioFile}<p>{selectedAudioFile.name} · {formatFileSize(selectedAudioFile.size)}</p>{/if}
+        </div>
+      {/if}
+
+      <button type="submit" disabled={isAddingAudio}>
+        {isAddingAudio ? 'Creating combined version…' : 'Create combined version'}
+      </button>
+    </form>
+
+    {#if audioMessage}<p aria-live="polite">{audioMessage}</p>{/if}
+  </dialog>
 
 
   <hr />
@@ -708,8 +1001,9 @@ import Footer from '$lib/Footer.svelte';
     <thead>
       <tr>
         <th>Episode ID</th>
+        <th>Title</th>
         <th>Created Date</th>
-        <th>Access Code</th>
+        <th>Participant</th>
         <th>Answers</th>
       </tr>
     </thead>
@@ -718,8 +1012,15 @@ import Footer from '$lib/Footer.svelte';
   {#each data.episodes as episode}
     <tr>
       <td><a href="/episode/{episode.id}" target="_blank" rel="external">{episode.id}</a></td>
+      <td>{episode.title ?? 'Untitled episode'}</td>
       <td>{new Date(episode.createdDate).toLocaleString()}</td>
-      <td>{episode.studentName}</td>
+      <td>{episode.participantType === 'student_id'
+        ? `Matriculation number: ${episode.participantIdentifier ?? episode.studentName ?? '—'}`
+        : episode.participantType === 'student_email'
+          ? `Email: ${episode.participantIdentifier ?? '—'}`
+        : episode.participantType === 'guest_code'
+          ? `Guest: ${episode.participantName ?? episode.participantIdentifier ?? '—'}`
+          : `Legacy: ${episode.participantIdentifier ?? episode.studentName ?? '—'}`}</td>
       <td>
         {#each Object.entries(parseEpisodeAnswers(episode.answers)) as [question, answer]}
           <p><i style="opacity: 0.5;">{question}</i> {answer}</p>
@@ -845,5 +1146,130 @@ import Footer from '$lib/Footer.svelte';
   .oer-upload-form button:disabled {
     cursor: not-allowed;
     opacity: 0.6;
+  }
+
+  .audio-dialog {
+    width: min(42rem, calc(100vw - 2rem));
+    max-height: calc(100vh - 2rem);
+    overflow: auto;
+    border: 0;
+    border-radius: 0.8rem;
+    padding: 1.5rem;
+    box-shadow: 0 1rem 3rem #0004;
+  }
+
+  .playlist-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+  }
+
+  .add-audio-icon {
+    display: inline-grid;
+    place-items: center;
+    width: 2.25rem;
+    height: 2.25rem;
+    padding: 0;
+    border-radius: 50%;
+    font-size: 1.5rem;
+    line-height: 1;
+  }
+
+  .audio-segment-list {
+    display: grid;
+    gap: 0.4rem;
+    width: 100%;
+    min-width: 0;
+    margin-top: 0.8rem;
+  }
+
+  .audio-segment-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.8rem;
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid #d7c6ec;
+    border-radius: 0.45rem;
+    background: #fcfaff;
+  }
+
+  .audio-segment-row span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .audio-row-actions {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .audio-row-play {
+    width: auto;
+    min-width: 4.5rem;
+    padding: 0.45rem 0.85rem;
+  }
+
+  .audio-row-delete {
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
+    border-radius: 50%;
+    background: #fff;
+    color: #842d38;
+    border: 1px solid #d6a8ad;
+    font-size: 1.2rem;
+    line-height: 1;
+  }
+
+  .audio-status {
+    margin: 0.5rem 0 0;
+    color: #54208d;
+    font-size: 0.95rem;
+  }
+
+  .audio-dialog::backdrop {
+    background: #21152b99;
+  }
+
+  .audio-dialog-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+
+  .audio-dialog-header h2 {
+    margin: 0;
+  }
+
+  .audio-dialog form {
+    display: grid;
+    gap: 0.7rem;
+  }
+
+  .audio-dropzone {
+    display: grid;
+    justify-items: center;
+    gap: 0.5rem;
+    margin: 0.75rem 0;
+    padding: 1.5rem;
+    border: 2px dashed #8a58bd;
+    border-radius: 0.6rem;
+    cursor: pointer;
+    text-align: center;
+  }
+
+  .audio-dropzone.dragging {
+    background: #f0e5fb;
+  }
+
+  .audio-dropzone input {
+    max-width: 100%;
   }
 </style>

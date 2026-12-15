@@ -1,5 +1,6 @@
 // src/routes/track/[trackUrl]/+page.server.ts
 import { checkAudioForTextAndVoice } from "$lib/server/audio";
+import { verifyParticipantJWT } from '$lib/server/jwt';
 import type { PageServerLoad } from "./$types";
 import { error } from '@sveltejs/kit';
 
@@ -10,16 +11,20 @@ import { prisma } from '$lib/server/db'
 
 
 
-export const load: PageServerLoad = async ({ params }) => {
+export const load: PageServerLoad = async ({ params, cookies }) => {
 
     const episodeUrl = params.episodeUrl as string;
     const episode = await prisma.episode.findFirst({
         where: { id: episodeUrl },
         include: {
+            audioItems: {
+                include: { audio: true },
+                orderBy: { position: 'asc' },
+            },
             track: {
                 include: {
                     segments: {
-                        
+                        include: { audio: true },
                         orderBy: {
                             position: 'asc',
                         },
@@ -31,7 +36,7 @@ export const load: PageServerLoad = async ({ params }) => {
     });
 
 
-    let episodeData: { fileName: string; text: string, type: string }[] = [];
+    let episodeData: { fileName: string; text: string; type: string; itemId?: string }[] = [];
 
     if (!episode) {
         throw error(404, 'Episode not found');
@@ -68,7 +73,14 @@ export const load: PageServerLoad = async ({ params }) => {
     // console.log('episode', episode);
 
     for (const segment of episode.track.segments) {
-        if (segment.type === 'text') {
+        if (segment.type === 'audio') {
+            if (!segment.audio?.folder) continue;
+            episodeData.push({
+                fileName: `${segment.audio.folder}/${segment.audio.fileName || `${segment.audio.id}.mp3`}`,
+                text: segment.audio.text || 'Audio segment',
+                type: segment.type
+            });
+        } else if (segment.type === 'text') {
 
             if (!segment.text) continue;
 
@@ -110,10 +122,42 @@ export const load: PageServerLoad = async ({ params }) => {
 
     }
 
+    for (const item of episode.audioItems) {
+        if (!item.audio.folder) continue;
+        episodeData.push({
+            fileName: `${item.audio.folder}/${item.audio.fileName || `${item.audio.id}.mp3`}`,
+            text: item.title,
+            type: 'personal-audio',
+            itemId: item.id,
+        });
+    }
+
+    const participantToken = cookies.get('aicast_participant_session');
+    const participantPayload = participantToken ? verifyParticipantJWT(participantToken) : null;
+    const canAddPersonalAudio = Boolean(
+        participantPayload &&
+        participantPayload.trackId === episode.trackId &&
+        participantPayload.participantId === episode.participantId
+    );
+    const availableEpisodes = canAddPersonalAudio
+        ? await prisma.episode.findMany({
+            where: {
+                trackId: episode.trackId,
+                participantId: episode.participantId,
+                id: { not: episode.id },
+            },
+            orderBy: { createdDate: 'desc' },
+            select: { id: true, title: true, createdDate: true },
+        })
+        : [];
+
 
     return {
         episodeData,
+        canAddPersonalAudio,
+        availableEpisodes,
         episodeUrl,
+        episodeTitle: episode.title,
         abuseMail,
         track,
         oerSources,

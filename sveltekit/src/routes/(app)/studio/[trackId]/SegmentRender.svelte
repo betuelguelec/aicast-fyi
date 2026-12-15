@@ -1,9 +1,9 @@
 <script lang="ts">
 
   import { onMount } from 'svelte';
-  import type { Segment, Voice, OerSource, OerPassage } from '@prisma/client';
+  import type { Segment, Voice, OerSource, OerPassage, Audio } from '@prisma/client';
 
-  type SegmentWithOerPassages = Segment & { oerPassages: OerPassage[] };
+  type SegmentWithOerPassages = Segment & { oerPassages: OerPassage[]; audio: Audio | null };
   type OerSourceWithPassages = OerSource & { passages: OerPassage[] };
 
 
@@ -48,6 +48,7 @@
       if (result.success) {
 
         audioSegment = result.filename;
+        onAudioLoaded(segment.position, result.filename);
         setTimeout(() => {
           audioLoading = false;
           console.log('Audio2  loaded from cache:', audioSegment);
@@ -229,8 +230,6 @@
       const result = await response.json();
       if (result.success) {
         segment.text = result.text.result;
-      } else {
-        segment.text = 'No old LLM response found.';
       }
     } catch (error) {
       // console.error('Error loading stored LLM response:', error);
@@ -240,7 +239,13 @@
 
 
   onMount(() => {
-    
+    if (segment.type === 'audio') {
+      if (segment.audio?.folder) {
+        audioSegment = `${segment.audio.folder}/${segment.audio.fileName || `${segment.audio.id}.mp3`}`;
+        onAudioLoaded(segment.position, audioSegment);
+      }
+      return;
+    }
     if (segment.type === 'ai') {
       loadStoredLLMResponse();
     }
@@ -259,9 +264,13 @@
     <input type="hidden" name="id" bind:value={segment.id} />
 
 
-  <label for="type">Type</label>
+  {#if segment.type === 'audio'}
+    <h3>{segment.audio?.text || segment.audio?.fileName || 'Audio segment'}</h3>
+    <p>Audio source added to this Track. Use Move Up, Move Down, or Delete Segment to manage its position.</p>
+  {:else}
+  <label for={`type-${segment.id}`}>Type</label>
 
-  <select name="type" bind:value={segment.type}>
+  <select id={`type-${segment.id}`} name="type" bind:value={segment.type}>
     <option value="text">Text</option>
     <option value="ai">AI</option>
   </select>
@@ -324,9 +333,9 @@
   <br>
 
 
-  <label for="type">Voice</label>
+  <label for={`voice-${segment.id}`}>Voice</label>
 
-  <select name='voice' bind:value={voiceInt} on:change={() => loadVoiceVersion()}>
+  <select id={`voice-${segment.id}`} name='voice' bind:value={voiceInt} on:change={() => loadVoiceVersion()}>
     {#each voices as voice}
 
       <option value={voice.voiceInt}>{voice.displayName}</option>
@@ -336,6 +345,7 @@
 
 
   <button type="submit">Save</button>
+  {/if}
 
   <div class="audioWrapper">
 
